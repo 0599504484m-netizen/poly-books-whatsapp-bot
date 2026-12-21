@@ -98,3 +98,46 @@ def test_twilio_endpoint_returns_twiml_when_package_is_installed():
     assert response.status_code == 200
     assert "<Message>" in response.text
     assert "application/xml" in response.headers["content-type"]
+
+
+
+def test_twilio_tryout_webhook_sends_api_reply(monkeypatch):
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC" + "1" * 32)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test-auth-token")
+    monkeypatch.setattr(
+        app_module, "twilio_signature_is_valid", lambda request, form: True
+    )
+    sent = {}
+
+    def fake_send(recipient, sender, message_text):
+        sent.update(recipient=recipient, sender=sender, message_text=message_text)
+        return {"sid": "SM" + "1" * 32}
+
+    monkeypatch.setattr(app_module, "send_twilio_api_message", fake_send)
+    response = client.post(
+        "/whatsapp-tryout-webhook",
+        data={
+            "Body": "كيف أطلب كتابًا؟",
+            "From": "whatsapp:+970599504484",
+            "To": "whatsapp:+17372508034",
+        },
+    )
+    assert response.status_code == 200
+    assert response.text == "OK"
+    assert sent["recipient"] == "whatsapp:+970599504484"
+    assert sent["sender"] == "whatsapp:+17372508034"
+    assert "أرسل اسم الكتاب" in sent["message_text"]
+
+
+def test_twilio_tryout_webhook_requires_credentials(monkeypatch):
+    monkeypatch.delenv("TWILIO_ACCOUNT_SID", raising=False)
+    monkeypatch.delenv("TWILIO_AUTH_TOKEN", raising=False)
+    response = client.post(
+        "/whatsapp-tryout-webhook",
+        data={
+            "Body": "كيف أطلب كتابًا؟",
+            "From": "whatsapp:+970599504484",
+            "To": "whatsapp:+17372508034",
+        },
+    )
+    assert response.status_code == 503

@@ -6,6 +6,7 @@ import hmac
 import logging
 import os
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -17,8 +18,10 @@ from faq_store import get_database_path, get_faqs, initialize_database
 
 try:
     from twilio.twiml.messaging_response import MessagingResponse
-except ImportError:  # Keeps local health checks usable before dependencies are installed.
+    from twilio.request_validator import RequestValidator
+except ImportError:  # Keeps health checks usable before dependencies are installed.
     MessagingResponse = None  # type: ignore[assignment,misc]
+    RequestValidator = None  # type: ignore[assignment,misc]
 
 load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -72,6 +75,63 @@ def _meta_signature_is_valid(raw_body: bytes, signature_header: str | None) -> b
         META_APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected, signature_header)
+
+
+def send_twilio_api_message(
+    recipient: str, sender: str, message_text: str
+) -> dict[str, Any]:
+    """Send a WhatsApp reply through Twilio's Messages REST API.
+
+    The current Twilio Trial Tryout UI does not support direct TwiML XML as a
+    webhook response, so its dedicated endpoint sends a separate API message.
+    """
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    if not account_sid or not auth_token:
+        raise RuntimeError(
+            "Twilio credentials are missing. Set TWILIO_ACCOUNT_SID and "
+            "TWILIO_AUTH_TOKEN in the hosting environment."
+        )
+
+    if not recipient.startswith("whatsapp:") or not sender.startswith("whatsapp:"):
+        raise ValueError("Twilio WhatsApp addresses must start with 'whatsapp:'.")
+
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
+    response = httpx.post(
+        url,
+        auth=(account_sid, auth_token),
+        data={"From": sender, "To": recipient, "Body": message_text},
+        timeout=20.0,
+    )
+    if response.is_error:
+        logger.error(
+            "Twilio Messages API rejected reply (HTTP %s): %s",
+            response.status_code, response.text[:1000],
+        )
+    response.raise_for_status()
+    return response.json()
+
+
+def twilio_signature_is_valid(
+    request: Request, form_values: dict[str, str]
+) -> bool:
+    """Validate Twilio's X-Twilio-Signature using the configured Auth Token."""
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    signature = request.headers.get("X-Twilio-Signature", "")
+    if not auth_token or RequestValidator is None or not signature:
+        return False
+
+    # Render terminates HTTPS before forwarding requests to Uvicorn. Rebuild
+    # the public URL from forwarded headers so it matches Twilio's signature.
+    parsed = urlsplit(str(request.url))
+    scheme = request.headers.get("x-forwarded-proto", "").split(",")[0].strip() or parsed.scheme
+    host = (
+        request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        or request.headers.get("host", "")
+        or parsed.netloc
+    )
+    public_url = urlunsplit((scheme, host, parsed.path, parsed.query, ""))
+    return RequestValidator(auth_token).validate(public_url, form_values, signature)
 
 
 def send_meta_message(recipient: str, message_text: str) -> dict[str, Any]:
@@ -149,6 +209,7 @@ def home() -> dict[str, Any]:
         "faqs": len(FAQ_ROWS),
         "meta_webhook": "/meta-webhook",
         "twilio_webhook": "/whatsapp-webhook",
+        "twilio_tryout_webhook": "/whatsapp-tryout-webhook",
         "docs": "/docs",
     }
 
@@ -228,6 +289,59 @@ def receive_twilio_webhook(
     twiml = MessagingResponse()
     twiml.message(answer)
     return Response(content=str(twiml), media_type="application/xml")
+
+
+@app.post("/whatsapp-tryout-webhook")
+async def receive_twilio_tryout_webhook(
+    request: Request,
+    Body: str = Form(...),
+    From: str = Form(...),
+    To: str = Form(...),
+) -> PlainTextResponse:
+    """Trial Tryout UI webhook: send the answer through the Messages API.
+
+    This route is separate from /whatsapp-webhook so the assignment's original
+    TwiML implementation remains intact for a full Sandbox/production sender.
+    The Tryout UI trial does not accept a direct TwiML XML webhook response.
+    """
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    if not account_sid or not auth_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Add TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN to Render Environment.",
+        )
+
+    form_values = {
+        str(key): str(value)
+        for key, value in (await request.form()).items()
+    }
+    if not twilio_signature_is_valid(request, form_values):
+        raise HTTPException(status_code=403, detail="Invalid Twilio webhook signature")
+
+    if not Body.strip():
+        return PlainTextResponse("OK - empty message ignored")
+
+    answer = lookup_reply(Body)
+    try:
+        result = send_twilio_api_message(
+            recipient=From.strip(),
+            sender=To.strip(),
+            message_text=answer,
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        logger.exception("Failed to send FAQ reply through Twilio Messages API")
+        raise HTTPException(
+            status_code=502,
+            detail="Twilio could not send the FAQ reply. Check Render logs for the Twilio API error.",
+        )
+
+    logger.info(
+        "Twilio API reply accepted for sender ending %s; message SID present=%s",
+        From[-4:],
+        bool(result.get("sid")) if isinstance(result, dict) else False,
+    )
+    return PlainTextResponse("OK")
 
 
 @app.get("/faqs")

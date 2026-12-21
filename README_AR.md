@@ -205,3 +205,13 @@ Invoke-WebRequest -Uri http://127.0.0.1:8000/whatsapp-webhook -Method Post -Body
 ## 12. حدود ما تم إنجازه
 
 حزمة المشروع جاهزة محليًا ويمكن اختبار مساراتها الأساسية. **لم يتم ربط حساب Meta أو Twilio نيابة عنك ولم يتم نشرها على حساب GitHub/Render الخاص بك**؛ هذه الخطوات تتطلب حساباتك ورموزًا سرية لا يجوز وضعها داخل الأرشيف. بعد إدخال مفاتيحك وإتمام ربط webhook، يجب إجراء اختبار الرسائل من هاتفك كما يطلب الفصل.
+
+
+## ملاحظة مهمة لواجهة Twilio Trial الجديدة
+
+الواجهة الجديدة **Try out WhatsApp** لا تدعم إرجاع TwiML XML مباشرة من رد الـWebhook. لذلك أضفنا مسارًا إضافيًا للتجربة: `POST /whatsapp-tryout-webhook`. يستقبل `Body` و`From` و`To` من Twilio، يبحث عن الإجابة في SQLite/Whoosh، ثم يرسلها عبر Twilio Messages API ويرجع HTTP 200 عاديًا.
+
+- استخدم في صفحة **Receive a message** > **Custom** هذا الرابط: `https://YOUR-RENDER-APP.onrender.com/whatsapp-tryout-webhook`، والطريقة `HTTP POST`.
+- أضف `TWILIO_ACCOUNT_SID` و`TWILIO_AUTH_TOKEN` في Render Environment فقط. لا ترفعها إلى GitHub ولا ترسلها في المحادثات.
+- احتفظ بالمسار الأصلي `/whatsapp-webhook`؛ فهو ما زال ينفذ متطلبات الكتاب حرفيًا باستخدام FastAPI Form و`MessagingResponse` وTwiML.
+- ردود WhatsApp الحرة مسموحة داخل نافذة خدمة العميل التي تستمر 24 ساعة بعد رسالة المستخدم، لكن حساب Trial قد يفرض قيودًا إضافية على الرسائل الصادرة. إذا رفضت API الإرسال، راجع رمز الخطأ في Render Logs.
