@@ -1,0 +1,2 @@
+Install exact compatible packages with: python -m pip install -r requirements.txt
+Whoosh is required for the assignment's retrieval implementation; the code includes a tiny development fallback only for dependency-free smoke checks.
